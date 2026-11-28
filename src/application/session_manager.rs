@@ -1,22 +1,33 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use base64::{Engine as _, engine::general_purpose};
-use tokio::sync::{RwLock, broadcast, mpsc, oneshot};
+use tokio::sync::{RwLock, mpsc, oneshot};
 use uuid::Uuid;
 
 use crate::domain::errors::{PortixError, Result};
-use crate::domain::events::{ConnectionStatusEvent, ErrorEvent, TerminalOutputEvent};
 use crate::domain::profile::SshProfile;
 use crate::domain::session::{ConnectionStatus, RemoteSystemSnapshot, SessionInfo};
-use crate::infrastructure::ssh_client::{SshCommand, SshRuntime};
+use crate::infrastructure::host_keys::default_known_hosts_path;
+use crate::infrastructure::ssh_client::{SshCommand, SshRuntime, home_dir};
+
+/// Output capacity per session, in chunks.
+const OUTPUT_CAPACITY: usize = 256;
 
 #[derive(Clone)]
 pub struct SessionManager {
     sessions: Arc<RwLock<HashMap<String, ManagedSession>>>,
-    output_tx: broadcast::Sender<TerminalOutputEvent>,
-    status_tx: broadcast::Sender<ConnectionStatusEvent>,
-    error_tx: broadcast::Sender<ErrorEvent>,
+    /// None = the user's ~/.ssh/known_hosts.
+    known_hosts: Option<PathBuf>,
+}
+
+/// A connected session's output, read off the UI thread.
+pub struct SessionIo {
+    /// Terminal bytes, in order and complete; closes when the session ends.
+    pub output: mpsc::Receiver<Vec<u8>>,
+    /// Resolves when the session ends: None = clean close, Some(msg) = error.
+    pub closed: oneshot::Receiver<Option<String>>,
 }
 
 #[derive(Clone)]
@@ -35,40 +46,46 @@ enum RemotePlatform {
 
 impl SessionManager {
     pub fn new() -> Self {
-        let (output_tx, _) = broadcast::channel(1024);
-        let (status_tx, _) = broadcast::channel(256);
-        let (error_tx, _) = broadcast::channel(256);
         Self {
-            sessions: Arc::new(RwLock::new(HashMap::new())),
-            output_tx,
-            status_tx,
-            error_tx,
+            sessions: Arc::default(),
+            known_hosts: None,
         }
     }
 
-    pub fn terminal_output_stream(&self) -> broadcast::Receiver<TerminalOutputEvent> {
-        self.output_tx.subscribe()
+    #[cfg(test)]
+    pub(crate) fn with_known_hosts(path: PathBuf) -> Self {
+        Self {
+            sessions: Arc::default(),
+            known_hosts: Some(path),
+        }
     }
 
-    pub fn connection_status_stream(&self) -> broadcast::Receiver<ConnectionStatusEvent> {
-        self.status_tx.subscribe()
+    #[cfg(test)]
+    pub(crate) async fn session_count(&self) -> usize {
+        self.sessions.read().await.len()
     }
 
-    pub fn error_event_stream(&self) -> broadcast::Receiver<ErrorEvent> {
-        self.error_tx.subscribe()
-    }
-
-    pub async fn connect(&self, profile: SshProfile, cols: u32, rows: u32) -> Result<SessionInfo> {
+    /// Returns once the session is authenticated and its shell is running;
+    /// host key, auth and shell failures come back as typed [PortixError]s
+    /// and leave nothing registered.
+    pub async fn connect(
+        &self,
+        profile: SshProfile,
+        cols: u32,
+        rows: u32,
+    ) -> Result<(SessionInfo, SessionIo)> {
         profile.validate()?;
+        let known_hosts = match &self.known_hosts {
+            Some(path) => path.clone(),
+            None => default_known_hosts_path(home_dir())?,
+        };
+        let profile_id = profile.id.clone();
+        let runtime = SshRuntime::open(profile, known_hosts, cols, rows).await?;
 
         let session_id = Uuid::new_v4().to_string();
         let (command_tx, command_rx) = mpsc::channel(512);
-        let info = SessionInfo {
-            id: session_id.clone(),
-            profile_id: profile.id.clone(),
-            status: ConnectionStatus::Connecting,
-        };
-
+        let (output_tx, output) = mpsc::channel(OUTPUT_CAPACITY);
+        let (closed_tx, closed) = oneshot::channel();
         self.sessions.write().await.insert(
             session_id.clone(),
             ManagedSession {
@@ -76,44 +93,22 @@ impl SessionManager {
                 remote_platform: Arc::new(RwLock::new(None)),
             },
         );
-        self.emit_status(
-            &session_id,
-            ConnectionStatus::Connecting,
-            Some("connecting"),
-        );
 
         let sessions = self.sessions.clone();
-        let output_tx = self.output_tx.clone();
-        let status_tx = self.status_tx.clone();
-        let error_tx = self.error_tx.clone();
+        let id = session_id.clone();
         tokio::spawn(async move {
-            let mut final_status = ConnectionStatus::Disconnected;
-            let mut final_message = None;
-            let runtime = SshRuntime::new(
-                profile,
-                session_id.clone(),
-                output_tx,
-                status_tx.clone(),
-                error_tx.clone(),
-            );
-            let result = runtime.run(command_rx, cols, rows).await;
-            if let Err(error) = result {
-                final_status = ConnectionStatus::Error;
-                final_message = Some(error.to_string());
-                let _ = error_tx.send(ErrorEvent {
-                    session_id: Some(session_id.clone()),
-                    message: error.to_string(),
-                });
-            }
-            sessions.write().await.remove(&session_id);
-            let _ = status_tx.send(ConnectionStatusEvent {
-                session_id,
-                status: final_status,
-                message: final_message,
-            });
+            // Drops output_tx when done, so `output` closes before `closed` fires.
+            let result = runtime.run(command_rx, output_tx).await;
+            sessions.write().await.remove(&id);
+            let _ = closed_tx.send(result.err().map(|error| error.to_string()));
         });
 
-        Ok(info)
+        let info = SessionInfo {
+            id: session_id,
+            profile_id,
+            status: ConnectionStatus::Connected,
+        };
+        Ok((info, SessionIo { output, closed }))
     }
 
     pub async fn disconnect(&self, session_id: String) -> Result<()> {
@@ -184,14 +179,6 @@ impl SessionManager {
             .get(session_id)
             .cloned()
             .ok_or_else(|| PortixError::SessionNotFound(session_id.to_owned()))
-    }
-
-    fn emit_status(&self, session_id: &str, status: ConnectionStatus, message: Option<&str>) {
-        let _ = self.status_tx.send(ConnectionStatusEvent {
-            session_id: session_id.to_owned(),
-            status,
-            message: message.map(str::to_owned),
-        });
     }
 
     /// Detect if the remote host is Windows.

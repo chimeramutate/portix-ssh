@@ -1,14 +1,20 @@
 use std::sync::LazyLock;
 
-use crate::application::session_manager::SessionManager;
+use crate::application::session_manager::{SessionIo, SessionManager};
 use crate::domain::profile::SshProfile;
 use crate::domain::session::{RemoteSystemSnapshot, SessionInfo};
 use crate::infrastructure::{host_keys, keyboard_interactive, port_forward, ssh_client};
 
 static SESSION_MANAGER: LazyLock<SessionManager> = LazyLock::new(SessionManager::new);
 
-pub async fn connect(profile: SshProfile, cols: u32, rows: u32) -> anyhow::Result<SessionInfo> {
-    Ok(SESSION_MANAGER.connect(profile, cols, rows).await?)
+/// Errors are [crate::domain::errors::PortixError] (host key, auth prompts,
+/// key passphrase...), so callers can match on them.
+pub async fn connect(
+    profile: SshProfile,
+    cols: u32,
+    rows: u32,
+) -> crate::domain::errors::Result<(SessionInfo, SessionIo)> {
+    SESSION_MANAGER.connect(profile, cols, rows).await
 }
 
 pub async fn disconnect(session_id: String) -> anyhow::Result<()> {

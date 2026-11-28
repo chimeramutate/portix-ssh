@@ -106,22 +106,67 @@ impl server::Handler for TestServer {
         Ok(())
     }
 
-    /// `cat`: echoes stdin back until the client's EOF.
+    async fn pty_request(
+        &mut self,
+        id: ChannelId,
+        _: &str,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: &[(russh::Pty, u32)],
+        session: &mut Session,
+    ) -> std::result::Result<(), Self::Error> {
+        session.channel_success(id)
+    }
+
+    /// Greets with [SHELL_GREETING] and stays open until the client closes.
+    async fn shell_request(
+        &mut self,
+        id: ChannelId,
+        session: &mut Session,
+    ) -> std::result::Result<(), Self::Error> {
+        let Some(mut channel) = self.channels.remove(&id) else {
+            return session.channel_failure(id);
+        };
+        session.channel_success(id)?;
+        tokio::spawn(async move {
+            let _ = channel.data(SHELL_GREETING).await;
+            while channel.wait().await.is_some() {}
+        });
+        Ok(())
+    }
+
+    /// `cat` echoes stdin back until the client's EOF; `pattern` writes
+    /// [pattern] of [PATTERN_LEN] bytes, then exits; `exit0` just exits.
     async fn exec_request(
         &mut self,
         id: ChannelId,
         command: &[u8],
         session: &mut Session,
     ) -> std::result::Result<(), Self::Error> {
-        let (Some(channel), b"cat") = (self.channels.remove(&id), command) else {
-            return Ok(session.channel_failure(id)?);
+        let Some(channel) = self.channels.remove(&id) else {
+            return session.channel_failure(id);
+        };
+        let output = match command {
+            b"cat" => None,
+            b"pattern" => Some(pattern(PATTERN_LEN)),
+            b"exit0" => Some(Vec::new()),
+            _ => return session.channel_failure(id),
         };
         session.channel_success(id)?;
         tokio::spawn(async move {
             use tokio::io::AsyncWriteExt;
-            let (mut from_client, mut to_client) = tokio::io::split(channel.into_stream());
-            let _ = tokio::io::copy(&mut from_client, &mut to_client).await;
-            let _ = to_client.shutdown().await;
+            let Some(output) = output else {
+                let (mut from_client, mut to_client) = tokio::io::split(channel.into_stream());
+                let _ = tokio::io::copy(&mut from_client, &mut to_client).await;
+                let _ = to_client.shutdown().await;
+                return;
+            };
+            let _ = channel.data(&output[..]).await;
+            let _ = channel.exit_status(0).await;
+            let _ = channel.eof().await;
+            let _ = channel.close().await;
         });
         Ok(())
     }
@@ -217,6 +262,13 @@ impl server::Handler for TestServer {
 static FORWARDED_AGENT_KEYS: AtomicUsize = AtomicUsize::new(0);
 
 const SFTP_SERVER: &str = "/usr/libexec/sftp-server";
+
+const SHELL_GREETING: &[u8] = b"welcome to the test shell\r\n";
+const PATTERN_LEN: usize = 50 * 1024 * 1024;
+
+fn pattern(len: usize) -> Vec<u8> {
+    (0..len).map(|i| (i % 251) as u8).collect()
+}
 
 /// Starts a server on 127.0.0.1 and returns its port and host key.
 async fn start_server(forwards: Arc<AtomicUsize>) -> (u16, PrivateKey) {
@@ -705,4 +757,138 @@ async fn remote_forward_brings_server_connections_back_to_a_local_port() {
     let mut echoed = [0u8; 5];
     client.read_exact(&mut echoed).await.unwrap();
     assert_eq!(&echoed, b"hello");
+}
+
+mod typed_connect {
+    use super::*;
+    use crate::application::session_manager::SessionManager;
+    use crate::domain::session::ConnectionStatus;
+
+    async fn trusted_server(known_hosts: &Path) -> u16 {
+        let (port, key) = start_server(Arc::default()).await;
+        trust(known_hosts, port, &key);
+        port
+    }
+
+    #[tokio::test]
+    async fn connect_returns_after_shell_and_streams_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let known_hosts = dir.path().join("known_hosts");
+        let port = trusted_server(&known_hosts).await;
+        let manager = SessionManager::with_known_hosts(known_hosts);
+
+        let (info, mut io) = manager.connect(profile(port), 80, 24).await.unwrap();
+        assert!(matches!(info.status, ConnectionStatus::Connected));
+
+        let mut seen = Vec::new();
+        while seen.len() < SHELL_GREETING.len() {
+            let chunk = timeout(Duration::from_secs(5), io.output.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            seen.extend_from_slice(&chunk);
+        }
+        assert_eq!(seen, SHELL_GREETING);
+        manager.disconnect(info.id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn connect_to_unknown_host_is_typed_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (port, _) = start_server(Arc::default()).await;
+        let manager = SessionManager::with_known_hosts(dir.path().join("known_hosts"));
+
+        let error = manager.connect(profile(port), 80, 24).await.err().unwrap();
+
+        assert!(
+            matches!(&error, PortixError::HostKeyUnknown { host, port: p, .. }
+                if host == "127.0.0.1" && *p == port),
+            "{error}"
+        );
+        assert_eq!(manager.session_count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn unknown_jump_host_names_the_jump() {
+        let dir = tempfile::tempdir().unwrap();
+        let known_hosts = dir.path().join("known_hosts");
+        let (jump_port, _) = start_server(Arc::default()).await;
+        let target_port = trusted_server(&known_hosts).await;
+        let mut target = profile(target_port);
+        target.jump_host = Some(Box::new(profile(jump_port)));
+        let manager = SessionManager::with_known_hosts(known_hosts);
+
+        let error = manager.connect(target, 80, 24).await.err().unwrap();
+
+        assert!(
+            matches!(&error, PortixError::HostKeyUnknown { host, port, .. }
+                if host == "127.0.0.1" && *port == jump_port),
+            "{error}"
+        );
+        assert_eq!(manager.session_count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn refused_shell_fails_connect_and_registers_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let known_hosts = dir.path().join("known_hosts");
+        let port = trusted_server(&known_hosts).await;
+        let mut target = profile(port);
+        target.command = Some("no-such-command".to_owned());
+        let manager = SessionManager::with_known_hosts(known_hosts);
+
+        assert!(manager.connect(target, 80, 24).await.is_err());
+        assert_eq!(manager.session_count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn output_is_lossless_under_slow_consumer() {
+        let dir = tempfile::tempdir().unwrap();
+        let known_hosts = dir.path().join("known_hosts");
+        let port = trusted_server(&known_hosts).await;
+        let mut target = profile(port);
+        target.command = Some("pattern".to_owned());
+        let manager = SessionManager::with_known_hosts(known_hosts);
+
+        let (_, mut io) = manager.connect(target, 80, 24).await.unwrap();
+        // Stall first so the queue really fills: without it the reader keeps
+        // up and a lossy sender would pass too.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let expected = pattern(PATTERN_LEN);
+        let mut received = 0;
+        let mut chunks = 0u64;
+        while let Some(chunk) = io.output.recv().await {
+            assert!(received + chunk.len() <= PATTERN_LEN, "too many bytes");
+            assert!(
+                chunk == expected[received..received + chunk.len()],
+                "bytes differ near offset {received}"
+            );
+            received += chunk.len();
+            chunks += 1;
+            if chunks.is_multiple_of(64) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+        assert_eq!(received, PATTERN_LEN);
+    }
+
+    #[tokio::test]
+    async fn closed_reports_clean_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let known_hosts = dir.path().join("known_hosts");
+        let port = trusted_server(&known_hosts).await;
+        let mut target = profile(port);
+        target.command = Some("exit0".to_owned());
+        let manager = SessionManager::with_known_hosts(known_hosts);
+
+        let (_, mut io) = manager.connect(target, 80, 24).await.unwrap();
+        let ended = timeout(Duration::from_secs(5), async {
+            while io.output.recv().await.is_some() {}
+        })
+        .await;
+        assert!(ended.is_ok(), "output closes");
+        let closed = timeout(Duration::from_secs(5), io.closed).await.unwrap();
+        assert_eq!(closed, Ok(None));
+        assert_eq!(manager.session_count().await, 0);
+    }
 }

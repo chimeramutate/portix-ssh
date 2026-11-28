@@ -58,6 +58,12 @@ fn take_answers(host: &str, port: u16) -> Vec<Vec<String>> {
     ANSWERS.lock().unwrap().remove(&id).unwrap_or_default()
 }
 
+/// Drops the pending round and any saved answers for `host:port`, e.g. when
+/// the user cancels the prompt dialog.
+pub fn clear_pending(host: &str, port: u16) {
+    take_answers(host, port);
+}
+
 // ponytail: a lone hidden prompt mentioning "password" gets the saved
 // password (the usual PAM "Password: "); anything else goes to the user.
 fn is_password_prompt(prompts: &[(String, bool)]) -> bool {
@@ -180,5 +186,14 @@ mod tests {
         pend("cancel.test", vec![vec!["111".into()]]);
         assert!(take_answers("cancel.test", 22).is_empty());
         assert!(pending_prompts("cancel.test", 22).is_none());
+    }
+
+    #[test]
+    fn clear_pending_removes_prompts_and_answers() {
+        answer_pending("h", 22, vec!["111".into()]);
+        pend("h", vec![vec!["111".into()]]);
+        clear_pending("h", 22);
+        assert!(pending_prompts("h", 22).is_none());
+        assert!(take_answers("h", 22).is_empty());
     }
 }

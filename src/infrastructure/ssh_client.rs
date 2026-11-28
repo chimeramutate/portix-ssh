@@ -9,13 +9,11 @@ use russh::client;
 use russh::keys::agent::client::AgentClient;
 use russh::keys::{PrivateKey, PrivateKeyWithHashAlg, load_secret_key};
 use russh::{ChannelMsg, Disconnect};
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::{interval, timeout};
 
 use crate::domain::errors::{PortixError, Result};
-use crate::domain::events::{ConnectionStatusEvent, ErrorEvent, TerminalOutputEvent};
 use crate::domain::profile::SshProfile;
-use crate::domain::session::ConnectionStatus;
 use crate::infrastructure::host_keys::{
     default_known_hosts_path, forget_pending_host_key, verify_host_key,
 };
@@ -34,12 +32,14 @@ pub enum SshCommand {
     Disconnect,
 }
 
+/// An authenticated session with its PTY and shell (or command) started.
 pub struct SshRuntime {
     profile: SshProfile,
-    session_id: String,
-    output_tx: broadcast::Sender<TerminalOutputEvent>,
-    status_tx: broadcast::Sender<ConnectionStatusEvent>,
-    error_tx: broadcast::Sender<ErrorEvent>,
+    known_hosts: PathBuf,
+    session: client::Handle<Client>,
+    channel: russh::Channel<client::Msg>,
+    /// Output that arrived before the shell request was answered.
+    early_output: Vec<Vec<u8>>,
 }
 
 pub(crate) struct Client {
@@ -136,44 +136,65 @@ impl client::Handler for Client {
 }
 
 impl SshRuntime {
-    pub fn new(
+    /// Connects, authenticates, opens the PTY and starts the shell (or the
+    /// profile's command); fails if the server refuses any of it.
+    pub async fn open(
         profile: SshProfile,
-        session_id: String,
-        output_tx: broadcast::Sender<TerminalOutputEvent>,
-        status_tx: broadcast::Sender<ConnectionStatusEvent>,
-        error_tx: broadcast::Sender<ErrorEvent>,
-    ) -> Self {
-        Self {
+        known_hosts: PathBuf,
+        cols: u32,
+        rows: u32,
+    ) -> Result<Self> {
+        let session = connect_with_known_hosts(&profile, &known_hosts).await?;
+        let mut channel = session.channel_open_session().await?;
+        let mut early_output = Vec::new();
+        let (cols, rows) = normalize_terminal_size(cols, rows);
+        timeout(CONNECT_TIMEOUT, async {
+            channel
+                .request_pty(true, "xterm-256color", cols, rows, 0, 0, &[])
+                .await?;
+            wait_reply(&mut channel, &mut early_output, "PTY").await?;
+            if profile.forward_agent {
+                channel.agent_forward(false).await?;
+            }
+            match &profile.command {
+                Some(command) => channel.exec(true, command.as_bytes()).await?,
+                None => channel.request_shell(true).await?,
+            }
+            wait_reply(&mut channel, &mut early_output, "shell").await
+        })
+        .await
+        .map_err(|_| PortixError::ConnectionTimeout)??;
+        Ok(Self {
             profile,
-            session_id,
-            output_tx,
-            status_tx,
-            error_tx,
-        }
+            known_hosts,
+            session,
+            channel,
+            early_output,
+        })
     }
 
+    /// Pumps terminal I/O until the remote side ends or [SshCommand::Disconnect].
+    /// `output_tx.send().await` blocks on a full queue, so a slow reader
+    /// slows the server down instead of losing bytes.
     pub async fn run(
         self,
         mut command_rx: mpsc::Receiver<SshCommand>,
-        cols: u32,
-        rows: u32,
+        output_tx: mpsc::Sender<Vec<u8>>,
     ) -> Result<()> {
-        let session = self.connect_and_authenticate().await?;
-        let mut channel = session.channel_open_session().await?;
-        let (cols, rows) = normalize_terminal_size(cols, rows);
-        channel
-            .request_pty(false, "xterm-256color", cols, rows, 0, 0, &[])
-            .await?;
-        if self.profile.forward_agent {
-            channel.agent_forward(false).await?;
-        }
-        match &self.profile.command {
-            Some(command) => channel.exec(true, command.as_bytes()).await?,
-            None => channel.request_shell(true).await?,
+        let Self {
+            profile,
+            known_hosts,
+            session,
+            mut channel,
+            early_output,
+        } = self;
+        for data in early_output {
+            if output_tx.send(data).await.is_err() {
+                return Ok(());
+            }
         }
         let (exec_tx, exec_rx) = mpsc::channel::<ExecRequest>(64);
-        tokio::spawn(run_exec_worker(self.profile.clone(), exec_rx));
-        self.emit_status(ConnectionStatus::Connected, Some("connected"));
+        tokio::spawn(run_exec_worker(profile, known_hosts, exec_rx));
 
         let mut keepalive_tick = interval(KEEPALIVE_INTERVAL);
         keepalive_tick.tick().await; // consume the immediate first tick
@@ -188,29 +209,22 @@ impl SshRuntime {
                             channel.window_change(cols, rows, 0, 0).await?
                         },
                         Some(SshCommand::Exec { command, response_tx }) => {
-                            exec_tx
-                                .send((command, None, response_tx))
-                                .await
-                                .map_err(|_| PortixError::SessionNotFound(self.session_id.clone()))?;
+                            // The worker only stops when exec_tx drops, so this can't fail.
+                            let _ = exec_tx.send((command, None, response_tx)).await;
                         }
-                        Some(SshCommand::Disconnect) | None => {
-                            channel.eof().await.ok();
-                            channel.close().await.ok();
-                            session.disconnect(Disconnect::ByApplication, "", "en").await.ok();
-                            break;
-                        }
+                        Some(SshCommand::Disconnect) | None => break,
                     }
                 }
                 msg = channel.wait() => {
                     match msg {
                         Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
-                            let _ = self.output_tx.send(TerminalOutputEvent {
-                                session_id: self.session_id.clone(),
-                                data: data.to_vec(),
-                            });
+                            // Receiver gone: nobody is watching, so hang up.
+                            let Ok(()) = output_tx.send(data.to_vec()).await else {
+                                break;
+                            };
                         }
-                        Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
-                        Some(ChannelMsg::ExitStatus { .. }) => break,
+                        Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => return Ok(()),
+                        Some(ChannelMsg::ExitStatus { .. }) => return Ok(()),
                         _ => {}
                     }
                 }
@@ -226,27 +240,41 @@ impl SshRuntime {
                 }
             }
         }
+        channel.eof().await.ok();
+        channel.close().await.ok();
+        session
+            .disconnect(Disconnect::ByApplication, "", "en")
+            .await
+            .ok();
         Ok(())
     }
+}
 
-    async fn connect_and_authenticate(&self) -> Result<client::Handle<Client>> {
-        connect_and_authenticate_profile(&self.profile).await
-    }
-
-    fn emit_status(&self, status: ConnectionStatus, message: Option<&str>) {
-        let _ = self.status_tx.send(ConnectionStatusEvent {
-            session_id: self.session_id.clone(),
-            status,
-            message: message.map(str::to_owned),
-        });
-    }
-
-    #[allow(dead_code)]
-    fn emit_error(&self, message: impl Into<String>) {
-        let _ = self.error_tx.send(ErrorEvent {
-            session_id: Some(self.session_id.clone()),
-            message: message.into(),
-        });
+/// Waits for the server's answer to a `want_reply` channel request, keeping
+/// any output that arrives first.
+async fn wait_reply(
+    channel: &mut russh::Channel<client::Msg>,
+    early_output: &mut Vec<Vec<u8>>,
+    what: &str,
+) -> Result<()> {
+    loop {
+        match channel.wait().await {
+            Some(ChannelMsg::Success) => return Ok(()),
+            Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
+                early_output.push(data.to_vec())
+            }
+            Some(ChannelMsg::Failure) => {
+                return Err(PortixError::InvalidRequest(format!(
+                    "server refused the {what} request"
+                )));
+            }
+            Some(ChannelMsg::Eof | ChannelMsg::Close) | None => {
+                return Err(PortixError::InvalidRequest(format!(
+                    "server closed the channel during the {what} request"
+                )));
+            }
+            Some(_) => {}
+        }
     }
 }
 
@@ -312,13 +340,14 @@ pub(crate) async fn exec_on_profile(
     command: String,
     input: Option<String>,
 ) -> Result<String> {
+    let known_hosts = default_known_hosts_path(home_dir())?;
     let worker = PROFILE_EXEC
         .lock()
         .unwrap()
         .entry(format!("{profile:?}"))
         .or_insert_with(|| {
             let (tx, rx) = mpsc::channel::<ExecRequest>(16);
-            tokio::spawn(run_exec_worker(profile, rx));
+            tokio::spawn(run_exec_worker(profile, known_hosts, rx));
             tx
         })
         .clone();
@@ -327,14 +356,20 @@ pub(crate) async fn exec_on_profile(
         .send((command, input, response_tx))
         .await
         .map_err(|_| PortixError::ConnectionTimeout)?;
-    response_rx.await.map_err(|_| PortixError::ConnectionTimeout)?
+    response_rx
+        .await
+        .map_err(|_| PortixError::ConnectionTimeout)?
 }
 
-async fn run_exec_worker(profile: SshProfile, mut rx: mpsc::Receiver<ExecRequest>) {
+async fn run_exec_worker(
+    profile: SshProfile,
+    known_hosts: PathBuf,
+    mut rx: mpsc::Receiver<ExecRequest>,
+) {
     // KnownOnly: the interactive session has already recorded the host key, and
     // this worker reconnects silently in the background, so a key that is not
     // already trusted must never be accepted here.
-    let connect = || connect_and_authenticate_profile(&profile);
+    let connect = || connect_with_known_hosts(&profile, &known_hosts);
     let mut session = connect().await.ok();
 
     // This exec connection is idle between SFTP commands, so without keepalives
@@ -431,7 +466,7 @@ pub(crate) async fn connect_for_remote_forward(
     .await
 }
 
-async fn connect_with_known_hosts(
+pub(crate) async fn connect_with_known_hosts(
     profile: &SshProfile,
     known_hosts: &Path,
 ) -> Result<client::Handle<Client>> {
