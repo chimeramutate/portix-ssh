@@ -8,7 +8,6 @@ use std::sync::LazyLock;
 use crate::application::sftp_manager::SftpManager;
 use crate::domain::profile::SshProfile;
 use crate::domain::sftp::{RemoteFileEntry, TransferProgress};
-use crate::frb_generated::StreamSink;
 
 static SFTP_MANAGER: LazyLock<SftpManager> = LazyLock::new(SftpManager::default);
 
@@ -96,47 +95,31 @@ pub async fn sftp_copy(session_id: String, from: String, to: String) -> anyhow::
 }
 
 /// Downloads [remote_path] to [local_path], reporting progress on the
-/// returned stream, which ends when done or carries the error. An earlier
-/// interrupted download of the same file resumes. Cancelling the stream
-/// subscription stops the transfer (the partial file is kept for resuming).
+/// [progress] callback; return false from it to stop the transfer. An earlier
+/// interrupted download of the same file resumes (a stopped transfer keeps its
+/// partial file for that).
 pub async fn sftp_download(
     session_id: String,
     remote_path: String,
     local_path: String,
-    sink: StreamSink<TransferProgress>,
-) {
-    let result = async {
-        let connection = SFTP_MANAGER.get(&session_id).await?;
-        connection
-            .download(&remote_path, &PathBuf::from(local_path), |progress| {
-                sink.add(progress).is_ok()
-            })
-            .await
-    }
-    .await;
-    if let Err(error) = result {
-        let _ = sink.add_error(anyhow::Error::from(error));
-    }
+    progress: impl FnMut(TransferProgress) -> bool,
+) -> anyhow::Result<()> {
+    let connection = SFTP_MANAGER.get(&session_id).await?;
+    Ok(connection
+        .download(&remote_path, &PathBuf::from(local_path), progress)
+        .await?)
 }
 
-/// Uploads [local_path] to [remote_path]; same stream, resume and cancel
+/// Uploads [local_path] to [remote_path]; same callback, resume and stop
 /// behaviour as [sftp_download]. A replaced file keeps its permissions.
 pub async fn sftp_upload(
     session_id: String,
     local_path: String,
     remote_path: String,
-    sink: StreamSink<TransferProgress>,
-) {
-    let result = async {
-        let connection = SFTP_MANAGER.get(&session_id).await?;
-        connection
-            .upload(&PathBuf::from(local_path), &remote_path, |progress| {
-                sink.add(progress).is_ok()
-            })
-            .await
-    }
-    .await;
-    if let Err(error) = result {
-        let _ = sink.add_error(anyhow::Error::from(error));
-    }
+    progress: impl FnMut(TransferProgress) -> bool,
+) -> anyhow::Result<()> {
+    let connection = SFTP_MANAGER.get(&session_id).await?;
+    Ok(connection
+        .upload(&PathBuf::from(local_path), &remote_path, progress)
+        .await?)
 }

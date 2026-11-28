@@ -1,20 +1,11 @@
-use flutter_rust_bridge::frb;
 use std::sync::LazyLock;
-use serde::Serialize;
-use tokio::sync::broadcast;
 
 use crate::application::session_manager::SessionManager;
 use crate::domain::profile::SshProfile;
 use crate::domain::session::{RemoteSystemSnapshot, SessionInfo};
-use crate::frb_generated::StreamSink;
 use crate::infrastructure::{host_keys, keyboard_interactive, port_forward, ssh_client};
 
 static SESSION_MANAGER: LazyLock<SessionManager> = LazyLock::new(SessionManager::new);
-
-#[frb(init)]
-pub fn init_app() {
-    flutter_rust_bridge::setup_default_user_utils();
-}
 
 pub async fn connect(profile: SshProfile, cols: u32, rows: u32) -> anyhow::Result<SessionInfo> {
     Ok(SESSION_MANAGER.connect(profile, cols, rows).await?)
@@ -234,50 +225,6 @@ pub fn list_local_forwards() -> Vec<ForwardInfo> {
         .into_iter()
         .map(Into::into)
         .collect()
-}
-
-pub async fn terminal_output_stream(sink: StreamSink<String>) -> anyhow::Result<()> {
-    let mut rx = SESSION_MANAGER.terminal_output_stream();
-    tokio::spawn(async move {
-        forward_json_stream(&mut rx, sink).await;
-    });
-    Ok(())
-}
-
-pub async fn connection_status_stream(sink: StreamSink<String>) -> anyhow::Result<()> {
-    let mut rx = SESSION_MANAGER.connection_status_stream();
-    tokio::spawn(async move {
-        forward_json_stream(&mut rx, sink).await;
-    });
-    Ok(())
-}
-
-pub async fn error_event_stream(sink: StreamSink<String>) -> anyhow::Result<()> {
-    let mut rx = SESSION_MANAGER.error_event_stream();
-    tokio::spawn(async move {
-        forward_json_stream(&mut rx, sink).await;
-    });
-    Ok(())
-}
-
-async fn forward_json_stream<T>(rx: &mut broadcast::Receiver<T>, sink: StreamSink<String>)
-where
-    T: Clone + Serialize,
-{
-    loop {
-        match rx.recv().await {
-            Ok(event) => {
-                let Ok(json) = serde_json::to_string(&event) else {
-                    continue;
-                };
-                if sink.add(json).is_err() {
-                    break;
-                }
-            }
-            Err(broadcast::error::RecvError::Lagged(_)) => continue,
-            Err(broadcast::error::RecvError::Closed) => break,
-        }
-    }
 }
 
 #[cfg(test)]
