@@ -1,0 +1,60 @@
+[package]
+name = "portix-serv"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "portix_serv"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(frb_expand)"] }
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+flutter_rust_bridge = { version = "=2.13.0", features = ["user-utils"] }
+rand = "0.10"
+russh = { version = "0.63.1", features = ["ring"] }
+russh-sftp = "3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+# IronRDP — pure-Rust RDP client
+# Isolated in a separate workspace crate (portix_rdp) to avoid
+# the curve25519-dalek pre-release conflict with russh.
+# russh requires curve25519-dalek =5.0.0-rc.0
+# IronRDP/picky requires curve25519-dalek =5.0.0-rc.1
+# These two versions cannot coexist in a single Cargo dependency tree,
+# so portix_rdp is compiled as a SEPARATE cdylib (libportix_rdp.so)
+# with its own independent flutter_rust_bridge entry point.
+# Flutter loads BOTH .so files independently at runtime.
+
+[dev-dependencies]
+tempfile = "3"
+futures = "0.3"
+tokio = { version = "1", features = ["process"] }
+
+# ─── Release profile: hardened for distribution ───────────────────────────────
+# Goals:
+#   • Smallest possible binary (no debug symbols leaked into release artifact)
+#   • Aggressive inlining + dead-code elimination via LTO
+#   • panic=abort removes unwinding tables (less reversible, smaller binary)
+#   • opt-level=3 + codegen-units=1 for maximum optimisation & fewer symbols
+[profile.release]
+opt-level        = 3        # maximum speed optimisation
+lto              = "fat"    # whole-program link-time optimisation
+codegen-units    = 1        # single codegen unit → better inlining, fewer symbols
+panic            = "abort"  # no unwinding machinery; removes stack-trace strings
+strip            = "symbols" # strip ALL symbols from the final binary
+overflow-checks  = false    # disable integer-overflow checks in release builds
+debug            = false    # no debug info in release binary
+
+# ─── Hardened release profile used only in CI security-build step ─────────────
+# Identical to [release] but also strips debuginfo aggressively.
+[profile.release-hardened]
+inherits         = "release"
+strip            = "debuginfo"
