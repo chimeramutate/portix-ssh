@@ -20,6 +20,8 @@ struct TestServer {
     channels: HashMap<ChannelId, Channel<Msg>>,
     /// Keyboard-interactive rounds answered so far (password, then OTP).
     kbd_step: u8,
+    /// Password-method attempts seen, to prove a password is sent once.
+    password_tries: Arc<AtomicUsize>,
 }
 
 impl server::Handler for TestServer {
@@ -30,6 +32,7 @@ impl server::Handler for TestServer {
         _: &str,
         password: &str,
     ) -> std::result::Result<Auth, Self::Error> {
+        self.password_tries.fetch_add(1, Ordering::SeqCst);
         Ok(if password == "pw" {
             Auth::Accept
         } else {
@@ -283,12 +286,26 @@ async fn start_server_with(
     forwards: Arc<AtomicUsize>,
     sftp_root: Option<PathBuf>,
 ) -> (u16, PrivateKey) {
+    serve(forwards, sftp_root, None, Arc::default()).await
+}
+
+/// A server offering only `methods` (e.g. no keyboard-interactive).
+async fn serve(
+    forwards: Arc<AtomicUsize>,
+    sftp_root: Option<PathBuf>,
+    methods: Option<russh::MethodSet>,
+    password_tries: Arc<AtomicUsize>,
+) -> (u16, PrivateKey) {
     let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
-    let config = Arc::new(server::Config {
+    let mut config = server::Config {
         keys: vec![key.clone()],
         auth_rejection_time: Duration::from_millis(1),
         ..Default::default()
-    });
+    };
+    if let Some(methods) = methods {
+        config.methods = methods;
+    }
+    let config = Arc::new(config);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
@@ -298,6 +315,7 @@ async fn start_server_with(
                 sftp_root: sftp_root.clone(),
                 channels: HashMap::new(),
                 kbd_step: 0,
+                password_tries: password_tries.clone(),
             };
             let config = config.clone();
             tokio::spawn(async move {
@@ -896,4 +914,39 @@ mod typed_connect {
         assert_eq!(closed, Ok(None));
         assert_eq!(manager.session_count().await, 0);
     }
+}
+
+#[tokio::test]
+async fn password_only_server_gets_the_password_once() {
+    use russh::{MethodKind, MethodSet};
+    let dir = tempfile::tempdir().unwrap();
+    let known_hosts = dir.path().join("known_hosts");
+    let tries = Arc::new(AtomicUsize::new(0));
+    let methods = MethodSet::from(&[MethodKind::Password][..]);
+    let (port, key) = serve(Arc::default(), None, Some(methods), tries.clone()).await;
+    trust(&known_hosts, port, &key);
+
+    let mut target = profile(port);
+    target.password = Some("wrong".to_owned());
+    let error = connect_with_known_hosts(&target, &known_hosts).await.err().unwrap();
+    assert!(matches!(error, PortixError::AuthenticationFailed { .. }));
+    assert_eq!(tries.load(Ordering::SeqCst), 1, "a wrong password is sent once");
+
+    target.password = Some("pw".to_owned());
+    connect_with_known_hosts(&target, &known_hosts).await.unwrap();
+}
+
+#[tokio::test]
+async fn wrong_password_is_not_resent_after_keyboard_interactive() {
+    let dir = tempfile::tempdir().unwrap();
+    let known_hosts = dir.path().join("known_hosts");
+    let tries = Arc::new(AtomicUsize::new(0));
+    let (port, key) = serve(Arc::default(), None, None, tries.clone()).await;
+    trust(&known_hosts, port, &key);
+
+    let mut target = profile(port);
+    target.password = Some("wrong".to_owned());
+    let error = connect_with_known_hosts(&target, &known_hosts).await.err().unwrap();
+    assert!(matches!(error, PortixError::AuthenticationFailed { .. }));
+    assert_eq!(tries.load(Ordering::SeqCst), 0, "kbd-int used the password; no resend");
 }

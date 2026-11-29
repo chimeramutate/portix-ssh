@@ -106,7 +106,9 @@ pub(crate) async fn authenticate<H: client::Handler>(
         };
         let reply = match &profile.password {
             _ if prompts.is_empty() => Vec::new(),
-            Some(password) if is_password_prompt(&prompts) => {
+            // Only the first password prompt: later ones (an expired-password
+            // change asks for current/new/retype) belong to the user.
+            Some(password) if !password_sent && is_password_prompt(&prompts) => {
                 password_sent = true;
                 vec![password.clone()]
             }

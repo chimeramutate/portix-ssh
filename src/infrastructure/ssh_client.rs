@@ -537,6 +537,9 @@ async fn connect_forwarding_to(
     };
     // Set when the password method was skipped for keyboard-interactive.
     let mut password_deferred = false;
+    // Cleared when a refusal shows the server does not offer keyboard-
+    // interactive: asking anyway fails with a send error, not a refusal.
+    let mut kbd_offered = true;
     let primary = timeout(AUTH_TIMEOUT, async {
         let result = if let Some(key_pair) = key_pair {
             session
@@ -568,6 +571,7 @@ async fn connect_forwarding_to(
             let mut agent = connect_agent().await?;
             return authenticate_with_agent(&mut session, &profile.username, &mut agent).await;
         };
+        kbd_offered = offers_keyboard_interactive(&result);
         Ok(result.success())
     })
     .await
@@ -577,6 +581,7 @@ async fn connect_forwarding_to(
     // still pass with keyboard-interactive.
     let authenticated = match primary {
         Ok(true) => true,
+        Ok(false) if !kbd_offered => false,
         Ok(false) => {
             let (accepted, password_sent) =
                 keyboard_interactive::authenticate(&mut session, profile, AUTH_TIMEOUT).await?;
