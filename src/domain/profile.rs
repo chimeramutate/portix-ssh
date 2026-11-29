@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use super::errors::{PortixError, Result};
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct SshProfile {
     pub id: String,
     pub name: String,
@@ -23,6 +23,26 @@ pub struct SshProfile {
     /// The shell never reads it, so it stays out of the server's history.
     #[serde(default)]
     pub command: Option<String>,
+}
+
+/// Secrets print as `<redacted>` so a stray `{:?}` never leaks them.
+impl std::fmt::Debug for SshProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redact = |s: &Option<String>| s.as_ref().map(|_| "<redacted>");
+        f.debug_struct("SshProfile")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &redact(&self.password))
+            .field("private_key_path", &self.private_key_path)
+            .field("key_passphrase", &redact(&self.key_passphrase))
+            .field("jump_host", &self.jump_host)
+            .field("forward_agent", &self.forward_agent)
+            .field("command", &self.command)
+            .finish()
+    }
 }
 
 impl SshProfile {
@@ -72,6 +92,19 @@ mod tests {
             forward_agent: false,
             command: None,
         }
+    }
+
+    #[test]
+    fn debug_redacts_secrets() {
+        let mut jump = valid_profile();
+        jump.password = Some("hunter2".to_owned());
+        jump.key_passphrase = Some("hunter2".to_owned());
+        let mut profile = jump.clone();
+        profile.jump_host = Some(Box::new(jump));
+
+        let out = format!("{profile:?}");
+        assert!(!out.contains("hunter2"));
+        assert!(out.contains("<redacted>"));
     }
 
     #[test]
