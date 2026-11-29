@@ -70,12 +70,15 @@ fn is_password_prompt(prompts: &[(String, bool)]) -> bool {
     matches!(prompts, [(text, false)] if text.to_lowercase().contains("password"))
 }
 
-/// Runs keyboard-interactive auth; Ok(false) when the server refuses it.
+/// Runs keyboard-interactive auth. Returns (accepted, password_sent): `accepted`
+/// is false when the server refuses; `password_sent` says whether the saved
+/// password was used, so a caller never sends it a second time.
 pub(crate) async fn authenticate<H: client::Handler>(
     session: &mut client::Handle<H>,
     profile: &SshProfile,
     step_timeout: std::time::Duration,
-) -> Result<bool> {
+) -> Result<(bool, bool)> {
+    let mut password_sent = false;
     let mut answers = take_answers(&profile.host, profile.port).into_iter();
     let mut answered = Vec::new();
     let mut response = timeout(
@@ -86,8 +89,8 @@ pub(crate) async fn authenticate<H: client::Handler>(
     .map_err(|_| PortixError::AuthenticationTimeout)??;
     loop {
         let (name, instructions, prompts) = match response {
-            KeyboardInteractiveAuthResponse::Success => return Ok(true),
-            KeyboardInteractiveAuthResponse::Failure { .. } => return Ok(false),
+            KeyboardInteractiveAuthResponse::Success => return Ok((true, password_sent)),
+            KeyboardInteractiveAuthResponse::Failure { .. } => return Ok((false, password_sent)),
             KeyboardInteractiveAuthResponse::InfoRequest {
                 name,
                 instructions,
@@ -103,7 +106,10 @@ pub(crate) async fn authenticate<H: client::Handler>(
         };
         let reply = match &profile.password {
             _ if prompts.is_empty() => Vec::new(),
-            Some(password) if is_password_prompt(&prompts) => vec![password.clone()],
+            Some(password) if is_password_prompt(&prompts) => {
+                password_sent = true;
+                vec![password.clone()]
+            }
             _ => match answers.next() {
                 Some(reply) => {
                     answered.push(reply.clone());

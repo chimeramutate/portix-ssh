@@ -535,6 +535,8 @@ async fn connect_forwarding_to(
         )?),
         None => None,
     };
+    // Set when the password method was skipped for keyboard-interactive.
+    let mut password_deferred = false;
     let primary = timeout(AUTH_TIMEOUT, async {
         let result = if let Some(key_pair) = key_pair {
             session
@@ -547,16 +549,21 @@ async fn connect_forwarding_to(
                 )
                 .await?
         } else if let Some(password) = profile.password.clone() {
-            let result = session
-                .authenticate_password(profile.username.clone(), password)
-                .await?;
-            // Refused while the server still offers password: the password is
-            // wrong. Stop here instead of resending it to keyboard-interactive,
-            // which would cost a second failed login (fail2ban, faillock).
-            if password_refused(&result) {
-                return Err(auth_failed(profile));
+            // Like OpenSSH, prefer keyboard-interactive when offered: it fills the
+            // "Password:" prompt and also serves PAM OTP stacks, where the
+            // password method always fails. Either way the password is sent once
+            // (a resend would cost a second failed login: fail2ban, faillock).
+            let probe = session.authenticate_none(profile.username.clone()).await?;
+            if probe.success() {
+                probe
+            } else if offers_keyboard_interactive(&probe) {
+                password_deferred = true;
+                return Ok(false);
+            } else {
+                session
+                    .authenticate_password(profile.username.clone(), password)
+                    .await?
             }
-            result
         } else {
             let mut agent = connect_agent().await?;
             return authenticate_with_agent(&mut session, &profile.username, &mut agent).await;
@@ -571,10 +578,28 @@ async fn connect_forwarding_to(
     let authenticated = match primary {
         Ok(true) => true,
         Ok(false) => {
-            keyboard_interactive::authenticate(&mut session, profile, AUTH_TIMEOUT).await?
+            let (accepted, password_sent) =
+                keyboard_interactive::authenticate(&mut session, profile, AUTH_TIMEOUT).await?;
+            match profile.password.clone() {
+                // keyboard-interactive never asked for it (e.g. sshd with
+                // UsePAM no): the password method gets its single try.
+                Some(password) if !accepted && password_deferred && !password_sent => {
+                    timeout(
+                        AUTH_TIMEOUT,
+                        session.authenticate_password(profile.username.clone(), password),
+                    )
+                    .await
+                    .map_err(|_| PortixError::AuthenticationTimeout)??
+                    .success()
+                }
+                _ => accepted,
+            }
         }
         Err(error @ PortixError::SshAgent(_)) => {
-            if !keyboard_interactive::authenticate(&mut session, profile, AUTH_TIMEOUT).await? {
+            if !keyboard_interactive::authenticate(&mut session, profile, AUTH_TIMEOUT)
+                .await?
+                .0
+            {
                 return Err(error);
             }
             true
@@ -595,11 +620,11 @@ fn auth_failed(profile: &SshProfile) -> PortixError {
     }
 }
 
-fn password_refused(result: &russh::client::AuthResult) -> bool {
+fn offers_keyboard_interactive(result: &russh::client::AuthResult) -> bool {
     matches!(
         result,
-        russh::client::AuthResult::Failure { remaining_methods, partial_success: false }
-            if remaining_methods.iter().any(|m| matches!(m, russh::MethodKind::Password))
+        russh::client::AuthResult::Failure { remaining_methods, .. }
+            if remaining_methods.iter().any(|m| matches!(m, russh::MethodKind::KeyboardInteractive))
     )
 }
 
@@ -727,20 +752,20 @@ mod tests {
     use std::env;
 
     #[test]
-    fn password_refused_only_when_server_still_offers_password() {
+    fn keyboard_interactive_preferred_only_when_offered() {
         use russh::client::AuthResult;
         use russh::{MethodKind, MethodSet};
-        let fail = |m: &[MethodKind], partial| AuthResult::Failure {
+        let fail = |m: &[MethodKind]| AuthResult::Failure {
             remaining_methods: MethodSet::from(m),
-            partial_success: partial,
+            partial_success: false,
         };
-        let both = [MethodKind::Password, MethodKind::KeyboardInteractive];
-        assert!(password_refused(&fail(&both, false)));
-        // Password not offered (kbd-int only): keep the PAM fallback.
-        assert!(!password_refused(&fail(&[MethodKind::KeyboardInteractive], false)));
-        // Accepted as a first factor: continue to the OTP.
-        assert!(!password_refused(&fail(&both, true)));
-        assert!(!password_refused(&AuthResult::Success));
+        assert!(offers_keyboard_interactive(&fail(&[
+            MethodKind::Password,
+            MethodKind::KeyboardInteractive
+        ])));
+        // Password-only server: use the password method, once.
+        assert!(!offers_keyboard_interactive(&fail(&[MethodKind::Password])));
+        assert!(!offers_keyboard_interactive(&AuthResult::Success));
     }
 
     // normalize_terminal_size

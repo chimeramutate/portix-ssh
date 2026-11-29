@@ -50,6 +50,10 @@ impl server::Handler for TestServer {
             1 => b"kbd-pw",
             _ => b"123456",
         };
+        // A plain account: its password through PAM, no second factor.
+        if self.kbd_step == 1 && answer.as_deref() == Some(&b"pw"[..]) {
+            return Ok(Auth::Accept);
+        }
         if self.kbd_step > 0 && answer.as_deref() != Some(expected) {
             return Ok(Auth::reject());
         }
@@ -382,7 +386,8 @@ async fn keyboard_interactive_fills_the_password_and_asks_for_the_code() {
     let (port, key) = start_server(Arc::default()).await;
     trust(&known_hosts, port, &key);
     let mut target = profile(port);
-    // Refused by password auth, so the server falls back to its PAM prompts.
+    // keyboard-interactive is preferred: the saved password fills "Password:",
+    // then the server asks for its PAM second factor.
     target.password = Some("kbd-pw".to_owned());
 
     let error = connect_with_known_hosts(&target, &known_hosts)
