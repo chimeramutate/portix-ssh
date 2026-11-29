@@ -547,9 +547,16 @@ async fn connect_forwarding_to(
                 )
                 .await?
         } else if let Some(password) = profile.password.clone() {
-            session
+            let result = session
                 .authenticate_password(profile.username.clone(), password)
-                .await?
+                .await?;
+            // Refused while the server still offers password: the password is
+            // wrong. Stop here instead of resending it to keyboard-interactive,
+            // which would cost a second failed login (fail2ban, faillock).
+            if password_refused(&result) {
+                return Err(auth_failed(profile));
+            }
+            result
         } else {
             let mut agent = connect_agent().await?;
             return authenticate_with_agent(&mut session, &profile.username, &mut agent).await;
@@ -576,9 +583,24 @@ async fn connect_forwarding_to(
     };
 
     if !authenticated {
-        return Err(PortixError::AuthenticationFailed);
+        return Err(auth_failed(profile));
     }
     Ok(session)
+}
+
+fn auth_failed(profile: &SshProfile) -> PortixError {
+    PortixError::AuthenticationFailed {
+        host: profile.host.clone(),
+        port: profile.port,
+    }
+}
+
+fn password_refused(result: &russh::client::AuthResult) -> bool {
+    matches!(
+        result,
+        russh::client::AuthResult::Failure { remaining_methods, partial_success: false }
+            if remaining_methods.iter().any(|m| matches!(m, russh::MethodKind::Password))
+    )
 }
 
 fn agent_error(error: russh::keys::Error) -> PortixError {
@@ -703,6 +725,23 @@ fn expand_user_path(path: &str) -> PathBuf {
 mod tests {
     use super::*;
     use std::env;
+
+    #[test]
+    fn password_refused_only_when_server_still_offers_password() {
+        use russh::client::AuthResult;
+        use russh::{MethodKind, MethodSet};
+        let fail = |m: &[MethodKind], partial| AuthResult::Failure {
+            remaining_methods: MethodSet::from(m),
+            partial_success: partial,
+        };
+        let both = [MethodKind::Password, MethodKind::KeyboardInteractive];
+        assert!(password_refused(&fail(&both, false)));
+        // Password not offered (kbd-int only): keep the PAM fallback.
+        assert!(!password_refused(&fail(&[MethodKind::KeyboardInteractive], false)));
+        // Accepted as a first factor: continue to the OTP.
+        assert!(!password_refused(&fail(&both, true)));
+        assert!(!password_refused(&AuthResult::Success));
+    }
 
     // normalize_terminal_size
 

@@ -8,8 +8,8 @@ pub enum PortixError {
     InvalidRequest(String),
     #[error("session not found: {0}")]
     SessionNotFound(String),
-    #[error("authentication failed")]
-    AuthenticationFailed,
+    #[error("authentication failed for {host}:{port}")]
+    AuthenticationFailed { host: String, port: u16 },
     #[error("SFTP: {0}")]
     Sftp(String),
     #[error("transfer cancelled")]

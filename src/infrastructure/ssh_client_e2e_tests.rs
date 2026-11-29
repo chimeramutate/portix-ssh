@@ -404,7 +404,7 @@ async fn keyboard_interactive_fills_the_password_and_asks_for_the_code() {
         .await
         .err()
         .unwrap();
-    assert!(matches!(error, PortixError::AuthenticationFailed));
+    assert!(matches!(error, PortixError::AuthenticationFailed { .. }));
 
     keyboard_interactive::answer_pending("127.0.0.1", port, vec!["123456".to_owned()]);
     connect_with_known_hosts(&target, &known_hosts)
