@@ -370,7 +370,9 @@ async fn run_exec_worker(
     // this worker reconnects silently in the background, so a key that is not
     // already trusted must never be accepted here.
     let connect = || connect_with_known_hosts(&profile, &known_hosts);
-    let mut session = connect().await.ok();
+    // Connect lazily on the first exec request: an eager login here doubles
+    // every terminal's logins and fails on OTP hosts it cannot answer.
+    let mut session = None;
 
     // This exec connection is idle between SFTP commands, so without keepalives
     // the server reaps it. Keep it warm; if it died anyway, reconnect and retry once.
