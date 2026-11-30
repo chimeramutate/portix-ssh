@@ -96,7 +96,7 @@ impl server::Handler for TestServer {
     async fn auth_publickey(
         &mut self,
         _: &str,
-        _: &russh::keys::ssh_key::PublicKey,
+        _: russh::server::VerifiedPublicKey<'_>,
     ) -> std::result::Result<Auth, Self::Error> {
         // Reached only after the client proved it holds the key.
         Ok(Auth::Accept)
