@@ -71,6 +71,11 @@ fn parse_passwd(text: &str) -> HashMap<u32, String> {
         .collect()
 }
 
+/// The user named for `meta`'s uid, or the uid itself.
+fn owner_name(users: &HashMap<u32, String>, meta: &FileAttributes) -> Option<String> {
+    meta.uid.map(|uid| users.get(&uid).cloned().unwrap_or_else(|| uid.to_string()))
+}
+
 pub struct SftpConnection {
     ssh: client::Handle<Client>,
     sftp: SftpSession,
@@ -115,14 +120,7 @@ impl SftpConnection {
     /// Folders first, then by name. Symlinks report their target's type.
     pub async fn list(&self, path: &str) -> Result<Vec<RemoteFileEntry>> {
         let dir = self.resolve(path).await?;
-        // Not every server has a readable /etc/passwd; then owners show as uids.
-        let users = self
-            .users
-            .get_or_init(|| async {
-                let text = self.sftp.read("/etc/passwd").await.unwrap_or_default();
-                parse_passwd(&String::from_utf8_lossy(&text))
-            })
-            .await;
+        let users = self.users().await;
         let mut entries = Vec::new();
         for entry in self.sftp.read_dir(dir.clone()).await.map_err(sftp_error)? {
             let name = entry.file_name();
@@ -132,7 +130,7 @@ impl SftpConnection {
             let path = join(&dir, &name);
             let mut meta = entry.metadata();
             // A link's own owner, as `ls -l` shows it.
-            let owner = meta.uid.map(|uid| users.get(&uid).cloned().unwrap_or_else(|| uid.to_string()));
+            let owner = owner_name(users, &meta);
             if meta.file_type().is_symlink() {
                 if let Ok(target) = self.sftp.metadata(path.clone()).await {
                     meta = target;
@@ -253,6 +251,17 @@ impl SftpConnection {
         Ok(())
     }
 
+    /// The server's users by uid. Not every server has a readable
+    /// /etc/passwd; then owners show as uids.
+    async fn users(&self) -> &HashMap<u32, String> {
+        self.users
+            .get_or_init(|| async {
+                let text = self.sftp.read("/etc/passwd").await.unwrap_or_default();
+                parse_passwd(&String::from_utf8_lossy(&text))
+            })
+            .await
+    }
+
     /// The file at `path` (a link's target), as a listing would show it.
     pub async fn stat(&self, path: &str) -> Result<RemoteFileEntry> {
         let path = self.resolve(path).await?;
@@ -264,6 +273,7 @@ impl SftpConnection {
             size_bytes: meta.size.unwrap_or(0),
             modified_unix_seconds: meta.mtime.map_or(0, i64::from),
             mode: meta.permissions.unwrap_or(0) & 0o7777,
+            owner: owner_name(self.users().await, &meta),
         })
     }
 
