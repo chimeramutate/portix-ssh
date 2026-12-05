@@ -590,6 +590,42 @@ mod sftp {
     }
 
     #[tokio::test]
+    async fn write_replaces_whole_and_keeps_mode() {
+        if !Path::new(SFTP_SERVER).exists() {
+            return eprintln!("skipped: no {SFTP_SERVER}");
+        }
+        let root = tempfile::tempdir().unwrap();
+        let r = root.path().canonicalize().unwrap();
+        std::fs::write(r.join("conf"), "old contents, longer").unwrap();
+        std::fs::set_permissions(r.join("conf"), std::fs::Permissions::from_mode(0o640)).unwrap();
+        std::fs::write(r.join("real"), "a").unwrap();
+        std::os::unix::fs::symlink(r.join("real"), r.join("link")).unwrap();
+        let sftp = open(&r, &r.join("known_hosts")).await;
+
+        sftp.write("conf", b"new").await.unwrap();
+        assert_eq!(std::fs::read(r.join("conf")).unwrap(), b"new");
+        let mode = std::fs::metadata(r.join("conf")).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640);
+
+        sftp.write("link", b"through").await.unwrap();
+        assert!(std::fs::symlink_metadata(r.join("link")).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read(r.join("real")).unwrap(), b"through");
+
+        sftp.write("fresh", b"x").await.unwrap();
+        assert_eq!(std::fs::read(r.join("fresh")).unwrap(), b"x");
+
+        let st = sftp.stat("conf").await.unwrap();
+        assert_eq!((st.name.as_str(), st.size_bytes, st.mode), ("conf", 3, 0o640));
+
+        let left: Vec<_> = std::fs::read_dir(&r)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains("portix-save"))
+            .collect();
+        assert!(left.is_empty(), "no temp files left: {left:?}");
+    }
+
+    #[tokio::test]
     async fn interrupted_download_resumes_from_the_part_file() {
         if !Path::new(SFTP_SERVER).exists() {
             return eprintln!("skipped: no {SFTP_SERVER}");

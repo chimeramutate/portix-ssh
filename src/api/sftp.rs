@@ -39,6 +39,11 @@ pub async fn sftp_read(session_id: String, path: String) -> anyhow::Result<Vec<u
 }
 
 /// Overwrites [path] in place (keeps its permissions); creates it if missing.
+/// The file at [path], following a link; for noticing a change since it was read.
+pub async fn sftp_stat(session_id: String, path: String) -> anyhow::Result<RemoteFileEntry> {
+    Ok(SFTP_MANAGER.get(&session_id).await?.stat(&path).await?)
+}
+
 pub async fn sftp_write(session_id: String, path: String, data: Vec<u8>) -> anyhow::Result<()> {
     Ok(SFTP_MANAGER
         .get(&session_id)
