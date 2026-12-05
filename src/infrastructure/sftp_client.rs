@@ -1,6 +1,7 @@
 //! SFTP over its own SSH connection (the `sftp` subsystem), independent of
 //! terminal sessions: a file browser never shares a channel with a shell.
 
+use std::collections::HashMap;
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 
@@ -8,6 +9,7 @@ use russh::Disconnect;
 use russh::client;
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::{FileAttributes, OpenFlags};
+use tokio::sync::OnceCell;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
 
 use crate::domain::errors::{PortixError, Result};
@@ -56,9 +58,24 @@ fn join(dir: &str, name: &str) -> String {
     }
 }
 
+/// uid to user name, from `/etc/passwd` lines (`name:x:uid:...`).
+fn parse_passwd(text: &str) -> HashMap<u32, String> {
+    text.lines()
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| {
+            let mut f = l.split(':');
+            let name = f.next()?.trim();
+            let uid = f.nth(1)?.trim().parse().ok()?;
+            (!name.is_empty()).then(|| (uid, name.to_owned()))
+        })
+        .collect()
+}
+
 pub struct SftpConnection {
     ssh: client::Handle<Client>,
     sftp: SftpSession,
+    /// The server's users by uid, read once on the first listing.
+    users: OnceCell<HashMap<u32, String>>,
 }
 
 impl SftpConnection {
@@ -72,7 +89,7 @@ impl SftpConnection {
         let sftp = SftpSession::new(channel.into_stream())
             .await
             .map_err(sftp_error)?;
-        Ok(Self { ssh, sftp })
+        Ok(Self { ssh, sftp, users: OnceCell::new() })
     }
 
     pub fn is_closed(&self) -> bool {
@@ -98,6 +115,14 @@ impl SftpConnection {
     /// Folders first, then by name. Symlinks report their target's type.
     pub async fn list(&self, path: &str) -> Result<Vec<RemoteFileEntry>> {
         let dir = self.resolve(path).await?;
+        // Not every server has a readable /etc/passwd; then owners show as uids.
+        let users = self
+            .users
+            .get_or_init(|| async {
+                let text = self.sftp.read("/etc/passwd").await.unwrap_or_default();
+                parse_passwd(&String::from_utf8_lossy(&text))
+            })
+            .await;
         let mut entries = Vec::new();
         for entry in self.sftp.read_dir(dir.clone()).await.map_err(sftp_error)? {
             let name = entry.file_name();
@@ -106,6 +131,8 @@ impl SftpConnection {
             }
             let path = join(&dir, &name);
             let mut meta = entry.metadata();
+            // A link's own owner, as `ls -l` shows it.
+            let owner = meta.uid.map(|uid| users.get(&uid).cloned().unwrap_or_else(|| uid.to_string()));
             if meta.file_type().is_symlink() {
                 if let Ok(target) = self.sftp.metadata(path.clone()).await {
                     meta = target;
@@ -118,6 +145,7 @@ impl SftpConnection {
                 size_bytes: meta.size.unwrap_or(0),
                 modified_unix_seconds: meta.mtime.map_or(0, i64::from),
                 mode: meta.permissions.unwrap_or(0) & 0o7777,
+                owner,
             });
         }
         entries.sort_by(|a, b| {
@@ -509,6 +537,14 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn passwd_names_uids() {
+        let users = parse_passwd("# comment\nroot:x:0:0:root:/root:/bin/bash\nasep:x:1000:1000::/home/asep:/bin/zsh\nbroken\n:x:5:5::/:/bin/sh\nodd:x:nan:0::/:\n");
+        assert_eq!(users.get(&0).map(String::as_str), Some("root"));
+        assert_eq!(users.get(&1000).map(String::as_str), Some("asep"));
+        assert_eq!(users.len(), 2);
+    }
 
     #[test]
     fn home_relative_paths_map_to_sftp_relative_paths() {
