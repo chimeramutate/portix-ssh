@@ -25,6 +25,16 @@ pub struct SshProfile {
     pub command: Option<String>,
 }
 
+/// Secrets are wiped from memory when the profile is dropped. Copies made
+/// while authenticating (inside russh) are out of reach.
+impl Drop for SshProfile {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.password.zeroize();
+        self.key_passphrase.zeroize();
+    }
+}
+
 /// Secrets print as `<redacted>` so a stray `{:?}` never leaks them.
 impl std::fmt::Debug for SshProfile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
