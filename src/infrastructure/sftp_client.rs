@@ -71,6 +71,11 @@ fn parse_passwd(text: &str) -> HashMap<u32, String> {
         .collect()
 }
 
+/// The user named for `meta`'s uid, or the uid itself.
+fn owner_name(users: &HashMap<u32, String>, meta: &FileAttributes) -> Option<String> {
+    meta.uid.map(|uid| users.get(&uid).cloned().unwrap_or_else(|| uid.to_string()))
+}
+
 pub struct SftpConnection {
     ssh: client::Handle<Client>,
     sftp: SftpSession,
@@ -115,14 +120,7 @@ impl SftpConnection {
     /// Folders first, then by name. Symlinks report their target's type.
     pub async fn list(&self, path: &str) -> Result<Vec<RemoteFileEntry>> {
         let dir = self.resolve(path).await?;
-        // Not every server has a readable /etc/passwd; then owners show as uids.
-        let users = self
-            .users
-            .get_or_init(|| async {
-                let text = self.sftp.read("/etc/passwd").await.unwrap_or_default();
-                parse_passwd(&String::from_utf8_lossy(&text))
-            })
-            .await;
+        let users = self.users().await;
         let mut entries = Vec::new();
         for entry in self.sftp.read_dir(dir.clone()).await.map_err(sftp_error)? {
             let name = entry.file_name();
@@ -132,7 +130,7 @@ impl SftpConnection {
             let path = join(&dir, &name);
             let mut meta = entry.metadata();
             // A link's own owner, as `ls -l` shows it.
-            let owner = meta.uid.map(|uid| users.get(&uid).cloned().unwrap_or_else(|| uid.to_string()));
+            let owner = owner_name(users, &meta);
             if meta.file_type().is_symlink() {
                 if let Ok(target) = self.sftp.metadata(path.clone()).await {
                     meta = target;
@@ -160,17 +158,123 @@ impl SftpConnection {
         self.sftp.read(remote_path(path)).await.map_err(sftp_error)
     }
 
-    /// Overwrites in place, so the file keeps its permissions and owner.
+    /// Replaces the file whole: the data goes to a new file beside it, which
+    /// takes the old one's permissions (and owner, where the server allows)
+    /// and is then renamed over it. A connection lost halfway leaves the old
+    /// file as it was, never a cut-off one. A link is followed, so the file it
+    /// points at changes. Where the folder takes no new files, the file is
+    /// overwritten in place as before.
     pub async fn write(&self, path: &str, data: &[u8]) -> Result<()> {
+        let path = remote_path(path);
+        // The file a link points at; a new file is written at its own path.
+        let target = match self.sftp.canonicalize(path.clone()).await {
+            Ok(real) => real,
+            Err(_) => path,
+        };
+        let old = self.sftp.metadata(target.clone()).await.ok();
+        let (dir, name) = match target.rsplit_once('/') {
+            Some((d, n)) => (format!("{d}/"), n),
+            None => (String::new(), target.as_str()),
+        };
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let temp = format!("{dir}.{name}.portix-save-{stamp}");
+        let flags = OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE;
+        let Ok(mut file) = self.sftp.open_with_flags(temp.clone(), flags).await else {
+            return self.write_in_place(&target, data).await;
+        };
+        let written = async {
+            file.write_all(data).await?;
+            file.shutdown().await?;
+            if let Some(old) = &old {
+                self.keep_attributes(&temp, old).await;
+            }
+            self.replace(&temp, &target, old.is_some()).await
+        }
+        .await;
+        // The temp file goes only while the file is back at its name: if the
+        // swap failed halfway, it holds the only copy of the new version.
+        if written.is_err() && self.sftp.try_exists(target.clone()).await.unwrap_or(false) {
+            let _ = self.sftp.remove_file(temp).await;
+        }
+        written
+    }
+
+    async fn write_in_place(&self, path: &str, data: &[u8]) -> Result<()> {
         let flags = OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE;
         let mut file = self
             .sftp
-            .open_with_flags(remote_path(path), flags)
+            .open_with_flags(path, flags)
             .await
             .map_err(sftp_error)?;
         file.write_all(data).await?;
         file.shutdown().await?;
         Ok(())
+    }
+
+    /// The old file's permissions, then its owner; a server that refuses
+    /// the owner (not root) still gets the permissions.
+    async fn keep_attributes(&self, path: &str, old: &FileAttributes) {
+        let mode = FileAttributes {
+            permissions: old.permissions.map(|p| p & 0o7777),
+            ..FileAttributes::empty()
+        };
+        let _ = self.sftp.set_metadata(path, mode).await;
+        if let (Some(uid), Some(gid)) = (old.uid, old.gid) {
+            let owner = FileAttributes {
+                uid: Some(uid),
+                gid: Some(gid),
+                ..FileAttributes::empty()
+            };
+            let _ = self.sftp.set_metadata(path, owner).await;
+        }
+    }
+
+    /// Puts `temp` at `target`. SFTP's rename refuses an existing name, so
+    /// the old file steps aside first and comes back if the swap fails.
+    async fn replace(&self, temp: &str, target: &str, exists: bool) -> Result<()> {
+        if !exists {
+            return self.sftp.rename(temp, target).await.map_err(sftp_error);
+        }
+        let aside = format!("{temp}-old");
+        self.sftp.rename(target, aside.as_str()).await.map_err(sftp_error)?;
+        if let Err(e) = self.sftp.rename(temp, target).await {
+            if self.sftp.rename(aside.as_str(), target).await.is_err() {
+                return Err(PortixError::Sftp(format!(
+                    "{e}; the new version is in {temp} and the old one in {aside}"
+                )));
+            }
+            return Err(sftp_error(e));
+        }
+        let _ = self.sftp.remove_file(aside).await;
+        Ok(())
+    }
+
+    /// The server's users by uid. Not every server has a readable
+    /// /etc/passwd; then owners show as uids.
+    async fn users(&self) -> &HashMap<u32, String> {
+        self.users
+            .get_or_init(|| async {
+                let text = self.sftp.read("/etc/passwd").await.unwrap_or_default();
+                parse_passwd(&String::from_utf8_lossy(&text))
+            })
+            .await
+    }
+
+    /// The file at `path` (a link's target), as a listing would show it.
+    pub async fn stat(&self, path: &str) -> Result<RemoteFileEntry> {
+        let path = self.resolve(path).await?;
+        let meta = self.sftp.metadata(path.clone()).await.map_err(sftp_error)?;
+        Ok(RemoteFileEntry {
+            name: path.rsplit('/').next().unwrap_or(&path).to_owned(),
+            path: path.clone(),
+            is_directory: meta.is_dir(),
+            size_bytes: meta.size.unwrap_or(0),
+            modified_unix_seconds: meta.mtime.map_or(0, i64::from),
+            mode: meta.permissions.unwrap_or(0) & 0o7777,
+            owner: owner_name(self.users().await, &meta),
+        })
     }
 
     pub async fn create_dir(&self, path: &str) -> Result<()> {
