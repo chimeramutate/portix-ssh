@@ -372,7 +372,16 @@ async fn run_exec_worker(
     let connect = || connect_with_known_hosts(&profile, &known_hosts);
     // Connect lazily on the first exec request: an eager login here doubles
     // every terminal's logins and fails on OTP hosts it cannot answer.
-    let mut session = None;
+    let mut session: Option<Arc<client::Handle<Client>>> = None;
+    // Each request runs on its own channel of the one connection, so requests
+    // sent together (a log per pod) run together rather than one after another.
+    // ponytail: no cap here; sshd's MaxSessions (10 by default) refuses more,
+    // and callers send at most 8 at once.
+    let mut running = tokio::task::JoinSet::new();
+    let run = |handle: Arc<client::Handle<Client>>, command: String, input: Option<String>, response_tx: oneshot::Sender<Result<String>>, retried: bool| async move {
+        let result = run_exec(&handle, command.clone(), input.clone()).await;
+        (handle, command, input, response_tx, retried, result)
+    };
 
     // This exec connection is idle between SFTP commands, so without keepalives
     // the server reaps it. Keep it warm; if it died anyway, reconnect and retry once.
@@ -388,43 +397,50 @@ async fn run_exec_worker(
                 };
 
                 // Connect if there's no connection yet, with one retry.
-                let mut connect_error = None;
                 if session.is_none() {
-                    session = connect().await.ok();
-                    if session.is_none() {
+                    let mut connected = connect().await;
+                    if connected.is_err() {
                         // Retry once after a brief delay.
                         tokio::time::sleep(Duration::from_millis(500)).await;
-                        match connect().await {
-                            Ok(handle) => session = Some(handle),
-                            Err(err) => connect_error = Some(err),
+                        connected = connect().await;
+                    }
+                    match connected {
+                        Ok(handle) => session = Some(Arc::new(handle)),
+                        Err(err) => {
+                            let _ = response_tx.send(Err(err));
+                            continue;
                         }
                     }
                 }
-
-                let result = if let Some(handle) = session.as_ref() {
-                    let result = run_exec(handle, command.clone(), input.clone()).await;
-                    // A command that ran and exited non-zero is the answer; only a
-                    // broken connection is worth reconnecting (and re-running) for.
-                    if matches!(&result, Err(e) if !matches!(e, PortixError::InvalidRequest(_))) {
-                        // Dropped between pings: reconnect and retry once so the caller
-                        // never sees the transient failure.
-                        session = None;
-                        match connect().await {
-                            Ok(new_handle) => {
-                                session = Some(new_handle);
-                                run_exec(session.as_ref().unwrap(), command, input).await
-                            }
-                            // Why we can't get back in (host key, auth, network) says
-                            // more than the dead channel's "Channel send error".
-                            Err(err) => Err(err),
+                if let Some(handle) = &session {
+                    running.spawn(run(handle.clone(), command, input, response_tx, false));
+                }
+            }
+            Some(Ok((handle, command, input, response_tx, retried, result))) = running.join_next(), if !running.is_empty() => {
+                // A command that ran and exited non-zero is the answer; only a
+                // broken connection is worth reconnecting (and re-running) for.
+                if retried || !matches!(&result, Err(e) if !matches!(e, PortixError::InvalidRequest(_))) {
+                    let _ = response_tx.send(result);
+                    continue;
+                }
+                // Dropped between pings: reconnect once for every request that was
+                // on it, and retry so the caller never sees the transient failure.
+                if session.as_ref().is_some_and(|s| Arc::ptr_eq(s, &handle)) {
+                    match connect().await {
+                        Ok(new_handle) => session = Some(Arc::new(new_handle)),
+                        // Why we can't get back in (host key, auth, network) says
+                        // more than the dead channel's "Channel send error".
+                        Err(err) => {
+                            session = None;
+                            let _ = response_tx.send(Err(err));
+                            continue;
                         }
-                    } else {
-                        result
                     }
-                } else {
-                    Err(connect_error.unwrap_or(PortixError::ConnectionTimeout))
-                };
-                let _ = response_tx.send(result);
+                }
+                match &session {
+                    Some(handle) => drop(running.spawn(run(handle.clone(), command, input, response_tx, true))),
+                    None => drop(response_tx.send(Err(PortixError::ConnectionTimeout))),
+                }
             }
             _ = keepalive.tick() => {
                 if let Some(handle) = session.as_ref() {
