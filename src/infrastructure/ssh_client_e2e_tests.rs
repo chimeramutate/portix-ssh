@@ -145,7 +145,8 @@ impl server::Handler for TestServer {
     }
 
     /// `cat` echoes stdin back until the client's EOF; `pattern` writes
-    /// [pattern] of [PATTERN_LEN] bytes, then exits; `exit0` just exits.
+    /// [pattern] of [PATTERN_LEN] bytes, then exits; `exit0` just exits;
+    /// `sleep` exits after 400 ms.
     async fn exec_request(
         &mut self,
         id: ChannelId,
@@ -158,12 +159,16 @@ impl server::Handler for TestServer {
         let output = match command {
             b"cat" => None,
             b"pattern" => Some(pattern(PATTERN_LEN)),
-            b"exit0" => Some(Vec::new()),
+            b"exit0" | b"sleep" => Some(Vec::new()),
             _ => return session.channel_failure(id),
         };
+        let slow = command == b"sleep";
         session.channel_success(id)?;
         tokio::spawn(async move {
             use tokio::io::AsyncWriteExt;
+            if slow {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            }
             let Some(output) = output else {
                 let (mut from_client, mut to_client) = tokio::io::split(channel.into_stream());
                 let _ = tokio::io::copy(&mut from_client, &mut to_client).await;
@@ -778,6 +783,34 @@ async fn exec_input_reaches_the_command_on_stdin() {
         .unwrap();
 
     assert_eq!(output, manifest);
+}
+
+#[tokio::test]
+async fn exec_requests_sent_together_run_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let known_hosts = dir.path().join("known_hosts");
+    let (port, key) = start_server(Arc::new(AtomicUsize::new(0))).await;
+    trust(&known_hosts, port, &key);
+    let (tx, rx) = mpsc::channel(16);
+    tokio::spawn(run_exec_worker(profile(port), known_hosts, rx));
+    // The first one logs in, so the timing counts only the four after it.
+    let (first, done) = oneshot::channel();
+    tx.send(("exit0".to_owned(), None, first)).await.unwrap();
+    done.await.unwrap().unwrap();
+
+    let started = std::time::Instant::now();
+    let mut answers = Vec::new();
+    for _ in 0..4 {
+        let (response_tx, response_rx) = oneshot::channel();
+        tx.send(("sleep".to_owned(), None, response_tx)).await.unwrap();
+        answers.push(response_rx);
+    }
+    for answer in answers {
+        answer.await.unwrap().unwrap();
+    }
+
+    // One after another would take 1.6 s.
+    assert!(started.elapsed() < Duration::from_millis(1000), "took {:?}", started.elapsed());
 }
 
 #[tokio::test]
