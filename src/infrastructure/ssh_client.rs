@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use std::{
     env,
@@ -58,8 +59,25 @@ pub(crate) struct Client {
 
 type ExecRequest = (String, Option<String>, oneshot::Sender<Result<String>>);
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-const AUTH_TIMEOUT: Duration = Duration::from_secs(15);
+/// Seconds: reaching the server, signing in, one SFTP command. Set by [set_timeouts].
+static TIMEOUTS: [AtomicU64; 3] = [AtomicU64::new(15), AtomicU64::new(15), AtomicU64::new(10)];
+
+/// For every connection opened after this; 0 keeps a value as it is.
+pub fn set_timeouts(connect: u64, auth: u64, sftp: u64) {
+    for (t, v) in TIMEOUTS.iter().zip([connect, auth, sftp]) {
+        if v > 0 {
+            t.store(v, Ordering::Relaxed);
+        }
+    }
+}
+
+fn secs(i: usize) -> Duration {
+    Duration::from_secs(TIMEOUTS[i].load(Ordering::Relaxed))
+}
+
+pub(crate) fn sftp_timeout() -> u64 {
+    TIMEOUTS[2].load(Ordering::Relaxed)
+}
 const MIN_COLS: u32 = 20;
 const MIN_ROWS: u32 = 5;
 const MAX_COLS: u32 = 512;
@@ -148,7 +166,7 @@ impl SshRuntime {
         let mut channel = session.channel_open_session().await?;
         let mut early_output = Vec::new();
         let (cols, rows) = normalize_terminal_size(cols, rows);
-        timeout(CONNECT_TIMEOUT, async {
+        timeout(secs(0), async {
             channel
                 .request_pty(true, "xterm-256color", cols, rows, 0, 0, &[])
                 .await?;
@@ -540,7 +558,7 @@ async fn connect_forwarding_to(
             None => client::connect(config, profile.socket_addr(), handler).await,
         }
     };
-    let mut session = timeout(CONNECT_TIMEOUT, connecting)
+    let mut session = timeout(secs(0), connecting)
         .await
         .map_err(|_| PortixError::ConnectionTimeout)??;
 
@@ -556,7 +574,7 @@ async fn connect_forwarding_to(
     // Cleared when a refusal shows the server does not offer keyboard-
     // interactive: asking anyway fails with a send error, not a refusal.
     let mut kbd_offered = true;
-    let primary = timeout(AUTH_TIMEOUT, async {
+    let primary = timeout(secs(1), async {
         let result = if let Some(key_pair) = key_pair {
             session
                 .authenticate_publickey(
@@ -600,13 +618,13 @@ async fn connect_forwarding_to(
         Ok(false) if !kbd_offered => false,
         Ok(false) => {
             let (accepted, password_sent) =
-                keyboard_interactive::authenticate(&mut session, profile, AUTH_TIMEOUT).await?;
+                keyboard_interactive::authenticate(&mut session, profile, secs(1)).await?;
             match profile.password.clone() {
                 // keyboard-interactive never asked for it (e.g. sshd with
                 // UsePAM no): the password method gets its single try.
                 Some(password) if !accepted && password_deferred && !password_sent => {
                     timeout(
-                        AUTH_TIMEOUT,
+                        secs(1),
                         session.authenticate_password(profile.username.clone(), password),
                     )
                     .await
@@ -617,7 +635,7 @@ async fn connect_forwarding_to(
             }
         }
         Err(error @ PortixError::SshAgent(_)) => {
-            if !keyboard_interactive::authenticate(&mut session, profile, AUTH_TIMEOUT)
+            if !keyboard_interactive::authenticate(&mut session, profile, secs(1))
                 .await?
                 .0
             {

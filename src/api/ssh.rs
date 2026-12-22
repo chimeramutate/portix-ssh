@@ -5,6 +5,8 @@ use crate::domain::profile::SshProfile;
 use crate::domain::session::{RemoteSystemSnapshot, SessionInfo};
 use crate::infrastructure::{host_keys, keyboard_interactive, port_forward, ssh_client};
 
+pub use crate::infrastructure::ssh_client::set_timeouts;
+
 static SESSION_MANAGER: LazyLock<SessionManager> = LazyLock::new(SessionManager::new);
 
 /// Errors are [crate::domain::errors::PortixError] (host key, auth prompts,

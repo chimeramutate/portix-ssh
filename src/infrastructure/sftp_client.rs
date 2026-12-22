@@ -94,6 +94,7 @@ impl SftpConnection {
         let sftp = SftpSession::new(channel.into_stream())
             .await
             .map_err(sftp_error)?;
+        sftp.set_timeout(crate::infrastructure::ssh_client::sftp_timeout());
         Ok(Self { ssh, sftp, users: OnceCell::new() })
     }
 
