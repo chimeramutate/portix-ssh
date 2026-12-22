@@ -1019,3 +1019,21 @@ async fn wrong_password_is_not_resent_after_keyboard_interactive() {
     assert!(matches!(error, PortixError::AuthenticationFailed { .. }));
     assert_eq!(tries.load(Ordering::SeqCst), 0, "kbd-int used the password; no resend");
 }
+
+#[tokio::test]
+async fn a_set_connect_timeout_is_used() {
+    // Accepts, then never speaks SSH.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let _held = tokio::spawn(async move {
+        let _s = listener.accept().await;
+        std::future::pending::<()>().await
+    });
+    let dir = tempfile::tempdir().unwrap();
+    set_timeouts(1, 0, 0);
+    let started = std::time::Instant::now();
+    let r = connect_with_known_hosts(&profile(port), &dir.path().join("known_hosts")).await;
+    set_timeouts(15, 0, 0);
+    assert!(matches!(r, Err(PortixError::ConnectionTimeout)), "{:?}", r.err());
+    assert!(started.elapsed() < std::time::Duration::from_secs(3), "took {:?}", started.elapsed());
+}
